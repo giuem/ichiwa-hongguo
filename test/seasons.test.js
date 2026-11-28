@@ -170,7 +170,7 @@ test("media reads the details and the season list at once and caches the list bu
   }
 });
 
-test("calendar pages that cannot finish before the deadline are not started", async () => {
+test("cursor pages that cannot finish before the deadline are not started; first pages are", async () => {
   const seasons = seasonsOf([
     { seriesId: "100", title: "剧 第一季", index: 1, episodeCount: 60 },
     { seriesId: "200", title: "剧 第二季", index: 2, episodeCount: 60 },
@@ -179,20 +179,30 @@ test("calendar pages that cannot finish before the deadline are not started", as
     installHost();
     const calls = [];
     const client = {
-      async newReleases({ date, cursor }) {
+      async newReleases({ date, cursor, signal }) {
         calls.push(date || cursor || "today");
-        await delay(300);
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 300);
+          signal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            reject(new Error("aborted"));
+          });
+        });
         return { date: date || "20261127", dates: DAYS, items: [], hasMore: true, cursor: `${date || "t"}-p2` };
       },
     };
     await announceSeasons(client, seasons, { budgetMs, calendar: startCalendar(client) });
     return calls;
   };
-  // A 300ms page leaves 200ms of a 500ms budget: nothing more is started.
-  assert.deepEqual(await run(500), ["today"]);
-  // With 1000ms, the next pages fit and are read.
+  // A 300ms page leaves 200ms of a 500ms budget: no cursor page is started,
+  // but the first pages of the other days are, having no cursor to lose.
+  const short = await run(500);
+  assert.equal(short[0], "today");
+  assert.ok(!short.some((c) => c.endsWith("-p2")), `read ${short.join(",")}`);
+  assert.ok(short.length > 1, `read ${short.join(",")}`);
+  // With 1000ms, the cursor pages fit and are read.
   const more = await run(1000);
-  assert.ok(more.length > 1, `read ${more.join(",")}`);
+  assert.ok(more.includes("t-p2"), `read ${more.join(",")}`);
 });
 
 test("media waits at most a second for the season list once the details are in", async () => {

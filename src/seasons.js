@@ -6,6 +6,10 @@ const CALENDAR_PAGES = 3;
 const CALENDAR_CACHE_TTL_SEC = 600;
 const CALENDAR_CACHE_PREFIX = "hongguo_cal:";
 export const CALENDAR_BUDGET_MS = 1000;
+// Before the deadline is set, a cursor page is sent when a page is expected
+// to take at most this long: the details and the season list still have to
+// come in, so there is more time than the calendar budget.
+const CALENDAR_PREFETCH_MS = 2000;
 export const CALENDAR_PARALLEL = 4;
 
 export function seasonsOf(rawSeasons) {
@@ -121,6 +125,8 @@ export function calendarDates(dates, today, online) {
 //   hongguo_cal:today          {date, dates}: which day is today
 //   hongguo_cal:<YYYYMMDD>     the pages of one day read so far (DayRecord)
 //   hongguo_cal_cursor:<md5>   claims a cursor, so it is sent once only
+//   hongguo_cal_lock:<YYYYMMDD> held while a call reads, changes and writes
+//                              back the record of a day
 //   hongguo_cal_page_ms        how long a page takes, smoothed
 //
 // The server keeps a session per day: a cursor sent twice, or sent and cut
@@ -131,12 +137,24 @@ export function calendarDates(dates, today, online) {
 // dropped and the day read again from its first page, keeping the items
 // already in. A day is complete once a page says there is no more or
 // CALENDAR_PAGES pages are in. A record lives CALENDAR_CACHE_TTL_SEC from the
-// first page of its session and is never extended.
+// first page of its session and is never extended; each item keeps the
+// time it was read (cachedAt) and goes CALENDAR_CACHE_TTL_SEC after it,
+// whatever session carries it on.
+//
+// Every change to a day record is made under the day's lock, read, change
+// and write with no await in between, so that no call writes back a record
+// older than one another call wrote meanwhile. A claim records when it was
+// made: a cursor claimed more than CALENDAR_PENDING_FRESH_MS ago that is
+// still the record's next one belongs to a call cut off between the claim
+// and the pending mark, and the day starts over.
 //
 // DayRecord: {date, dates, items, pages, next, deviceId, startedAt,
 // complete, pending: {at, token} | null}
 const TODAY_KEY = `${CALENDAR_CACHE_PREFIX}today`;
 const CURSOR_CLAIM_PREFIX = "hongguo_cal_cursor:";
+const DAY_LOCK_PREFIX = "hongguo_cal_lock:";
+const DAY_LOCK_TRIES = 200;
+const DAY_LOCK_WAIT_MS = 5;
 const PAGE_MS_KEY = "hongguo_cal_page_ms";
 const CALENDAR_PENDING_FRESH_MS = 10_000;
 // Without host.cache.add a claim is written, read back after this long, and
@@ -154,7 +172,66 @@ function cacheGetJSON(key) {
 
 function loadDay(date) {
   const rec = cacheGetJSON(CALENDAR_CACHE_PREFIX + date);
-  return rec && Array.isArray(rec.items) ? rec : null;
+  if (!rec || !Array.isArray(rec.items)) return null;
+  const now = Date.now();
+  rec.items = rec.items.filter((r) => !(r.cachedAt > 0) || now - r.cachedAt < CALENDAR_CACHE_TTL_SEC * 1000);
+  return rec;
+}
+
+function stamp(items) {
+  const now = Date.now();
+  return (items || []).map((r) => ({ ...r, cachedAt: now }));
+}
+
+function hasAdd() {
+  return typeof host.cache.add === "function";
+}
+
+function tryLock(key) {
+  try {
+    return host.cache.add(key, "1", 1);
+  } catch {
+    return false;
+  }
+}
+
+function unlock(key) {
+  try {
+    host.cache.delete(key);
+  } catch {
+    // The lock lapses in a second.
+  }
+}
+
+// withDayLock runs fn, which must not await, holding the day's lock. Without
+// host.cache.add there is no lock and fn runs at once; with it, fn runs
+// without the lock only if the lock could not be had for a second, when it
+// would have lapsed anyway.
+async function withDayLock(date, fn) {
+  const key = DAY_LOCK_PREFIX + date;
+  let held = false;
+  for (let i = 0; i < DAY_LOCK_TRIES && hasAdd(); i++) {
+    if ((held = tryLock(key))) break;
+    await sleep(DAY_LOCK_WAIT_MS);
+  }
+  try {
+    return fn();
+  } finally {
+    if (held) unlock(key);
+  }
+}
+
+// withDayLockNow is withDayLock for a call that cannot wait: it tries the
+// lock once and, failing, does nothing and returns undefined.
+function withDayLockNow(date, fn) {
+  const key = DAY_LOCK_PREFIX + date;
+  const held = hasAdd() && tryLock(key);
+  if (hasAdd() && !held) return undefined;
+  try {
+    return fn();
+  } finally {
+    if (held) unlock(key);
+  }
 }
 
 function saveDay(rec) {
@@ -171,13 +248,18 @@ function freshPending(rec) {
   return Boolean(rec?.pending && Date.now() - (Number(rec.pending.at) || 0) < CALENDAR_PENDING_FRESH_MS);
 }
 
+// mergeItems adds the items of b to a; an item of b replaces the item of a
+// for the same series, in its place.
 function mergeItems(a, b) {
-  const out = [...a];
-  const seen = new Set(a.map((r) => r.seriesId || `t:${r.title}`));
-  for (const r of b) {
+  const out = [];
+  const at = new Map();
+  for (const r of [...a, ...b]) {
     const k = r.seriesId || `t:${r.title}`;
-    if (seen.has(k)) continue;
-    seen.add(k);
+    if (at.has(k)) {
+      out[at.get(k)] = r;
+      continue;
+    }
+    at.set(k, out.length);
     out.push(r);
   }
   return out;
@@ -191,12 +273,17 @@ function randomToken() {
   return host.encoding.hex(host.crypto.randomBytes(8));
 }
 
-// claimCursor makes sure a cursor is sent by one call only, ever.
+function claimKey(cursor) {
+  return CURSOR_CLAIM_PREFIX + host.crypto.md5(cursor);
+}
+
+// claimCursor makes sure a cursor is sent by one call only, ever. The claim
+// is "<ms>:<token>", the time it was made first.
 async function claimCursor(cursor) {
-  const key = CURSOR_CLAIM_PREFIX + host.crypto.md5(cursor);
-  const token = randomToken();
+  const key = claimKey(cursor);
+  const token = `${Date.now()}:${randomToken()}`;
   try {
-    if (typeof host.cache.add === "function") {
+    if (hasAdd()) {
       return host.cache.add(key, token, CALENDAR_CACHE_TTL_SEC);
     }
     if (host.cache.get(key)) return false;
@@ -208,21 +295,43 @@ async function claimCursor(cursor) {
   }
 }
 
-// dropPending gives up the session of a day whose cursor page this call
-// sent and lost: the next read starts the day over.
-function dropPending(date, token) {
+// claimedAt is when a cursor was claimed, or 0 when that is not known.
+function claimedAt(cursor) {
+  try {
+    const at = Number(String(host.cache.get(claimKey(cursor)) || "").split(":")[0]);
+    return at > 0 ? at : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// dropPendingNow gives up the session of a day whose cursor page this call
+// sent and lost: the next read starts the day over. The caller holds the
+// day's lock.
+function dropPendingNow(date, token, cursor) {
   const rec = loadDay(date);
-  if (rec?.pending?.token !== token) return;
+  if (!rec || (rec.pending?.token !== token && rec.next !== cursor)) return;
   rec.pending = null;
   rec.next = "";
   saveDay(rec);
 }
 
 class Calendar {
-  constructor(client) {
+  constructor(client, { cursors = true } = {}) {
     this.client = client;
+    // controller cuts off the first pages and keeps new pages from starting;
+    // cursorController cuts off the cursor pages in flight, which are lost
+    // when cut off, and so are left to finish while there is time.
     this.controller = new AbortController();
     this.signal = this.controller.signal;
+    this.cursorController = new AbortController();
+    // Cursor pages wait for allowCursors: a show with one season reads no
+    // calendar, and a cursor page it cut off would be lost.
+    this.cursorsAllowed = cursors;
+    this.gate = new Promise((resolve) => {
+      this.openGate = resolve;
+    });
+    if (cursors) this.openGate();
     // How long a page takes: the slowest page of this call, or the
     // estimate cached by earlier calls.
     this.pageMs = 0;
@@ -231,7 +340,7 @@ class Calendar {
     this.days = new Map(); // date -> {items, settled}
     this.today = null; // {date, dates}
     this.onChange = null;
-    this.sending = new Map(); // token -> date of the cursor pages in flight
+    this.sending = new Map(); // token -> {date, cursor} of the cursor pages in flight
     this.first = new Promise((resolve) => {
       this.settleFirst = resolve;
     });
@@ -241,13 +350,21 @@ class Calendar {
     return this.pageMs || this.cachedPageMs;
   }
 
-  // canStart says whether a page can come back in time. Before the deadline
-  // is set (the season list is not in yet), a cursor page is sent only when
-  // a page fits in the calendar budget; a first page has no cursor to lose.
+  // canStart says whether a page can be started. A first page has no
+  // cursor to lose and starts as long as the calendar runs. A cursor page
+  // starts only when it can come back in time: before the deadline is set
+  // (the season list is not in yet), when a page takes at most
+  // CALENDAR_PREFETCH_MS; after, when it fits in the time left.
   canStart(withCursor) {
     if (this.signal.aborted) return false;
-    if (!this.deadlineAt) return !withCursor || this.estimate() <= CALENDAR_BUDGET_MS;
+    if (!withCursor) return true;
+    if (!this.deadlineAt) return this.estimate() <= CALENDAR_PREFETCH_MS;
     return this.deadlineAt - Date.now() >= this.estimate();
+  }
+
+  allowCursors() {
+    this.cursorsAllowed = true;
+    this.openGate();
   }
 
   async timed(fn) {
@@ -310,6 +427,12 @@ class Calendar {
       for (;;) {
         if (rec?.complete || freshPending(rec)) break; // whole, or another call reads on
         if (rec?.next && !rec.pending && rec.deviceId === this.currentDevice()) {
+          if (!this.cursorsAllowed) {
+            await this.gate;
+            if (this.signal.aborted) break;
+            rec = loadDay(known);
+            continue;
+          }
           if (!this.canStart(true)) break;
           const next = await this.cursorPage(known, rec.next);
           if (!next) break;
@@ -336,27 +459,32 @@ class Calendar {
           }
         }
         this.absorb(known, page.items);
-        const latest = loadDay(known);
-        if (latest && (latest.complete || freshPending(latest) || (latest.next && latest.deviceId === this.currentDevice()))) {
-          // Another call has a usable session for the day: keep it.
-          latest.items = mergeItems(latest.items, page.items);
-          saveDay(latest);
-          rec = latest;
-          continue;
-        }
-        const more = Boolean(page.hasMore && page.cursor);
-        rec = {
-          date: known,
-          dates: page.dates || [],
-          items: mergeItems(latest?.items || [], page.items),
-          pages: 1,
-          next: more ? page.cursor : "",
-          deviceId: page.deviceId || "",
-          startedAt: Date.now(),
-          complete: !more,
-          pending: null,
-        };
-        saveDay(rec);
+        const day = known;
+        const items = stamp(page.items);
+        const device = this.currentDevice();
+        rec = await withDayLock(day, () => {
+          const latest = loadDay(day);
+          if (latest && (latest.complete || freshPending(latest) || (latest.next && latest.deviceId === device))) {
+            // Another call has a usable session for the day: keep it.
+            latest.items = mergeItems(latest.items, items);
+            saveDay(latest);
+            return latest;
+          }
+          const more = Boolean(page.hasMore && page.cursor);
+          const fresh = {
+            date: day,
+            dates: page.dates || [],
+            items: mergeItems(latest?.items || [], items),
+            pages: 1,
+            next: more ? page.cursor : "",
+            deviceId: page.deviceId || "",
+            startedAt: Date.now(),
+            complete: !more,
+            pending: null,
+          };
+          saveDay(fresh);
+          return fresh;
+        });
       }
     } finally {
       if (!date && !this.today) this.settleFirst(null);
@@ -369,46 +497,84 @@ class Calendar {
   }
 
   // cursorPage sends the cursor of a day once, and returns the day's record
-  // with the page in, or null when the page cannot be had.
+  // with the page in, the record started over when the cursor was lost by a
+  // call cut off, or null when the page cannot be had.
   async cursorPage(date, cursor) {
-    if (!(await claimCursor(cursor))) return null;
-    const rec = loadDay(date);
-    if (!rec || rec.next !== cursor || rec.pending) return null;
+    if (!(await claimCursor(cursor))) {
+      // Claimed by another call. If that call was cut off before it could
+      // mark the day pending, the cursor is lost: start the day over.
+      return withDayLock(date, () => {
+        const rec = loadDay(date);
+        if (!rec || rec.next !== cursor || freshPending(rec)) return null;
+        const at = claimedAt(cursor);
+        if (!at || Date.now() - at < CALENDAR_PENDING_FRESH_MS) return null;
+        rec.next = "";
+        rec.pending = null;
+        saveDay(rec);
+        return rec;
+      });
+    }
     const token = randomToken();
-    rec.next = "";
-    rec.pending = { at: Date.now(), token };
-    saveDay(rec);
-    this.sending.set(token, date);
+    const rec = await withDayLock(date, () => {
+      const rec = loadDay(date);
+      if (!rec || rec.next !== cursor || rec.pending) return null;
+      rec.next = "";
+      rec.pending = { at: Date.now(), token };
+      saveDay(rec);
+      return rec;
+    });
+    if (!rec) return null;
+    this.sending.set(token, { date, cursor });
     let page;
     try {
       page = await this.timed(() =>
-        this.client.newReleases({ cursor, deviceId: rec.deviceId, signal: this.signal })
+        this.client.newReleases({ cursor, deviceId: rec.deviceId, signal: this.cursorController.signal })
       );
     } catch {
-      dropPending(date, token);
-      return null;
-    } finally {
       this.sending.delete(token);
+      await withDayLock(date, () => dropPendingNow(date, token, cursor));
+      return null;
     }
+    this.sending.delete(token);
     this.absorb(date, page.items);
-    const latest = loadDay(date) || rec;
-    latest.items = mergeItems(latest.items, page.items);
-    if (latest.pending?.token === token) {
-      latest.pending = null;
-      latest.pages = (latest.pages || 1) + 1;
-      const more = Boolean(page.hasMore && page.cursor) && latest.pages < CALENDAR_PAGES;
-      latest.next = more ? page.cursor : "";
-      latest.complete = !more;
-    }
-    saveDay(latest);
-    return latest;
+    const items = stamp(page.items);
+    return withDayLock(date, () => {
+      const latest = loadDay(date) || rec;
+      latest.items = mergeItems(latest.items, items);
+      // The page is this session's next one while the record is still
+      // pending on this call, or, if a call that read the record before
+      // this one claimed the cursor has written it back since, while the
+      // record still has this cursor next.
+      if (latest.pending?.token === token || (!latest.pending && latest.next === cursor)) {
+        latest.pending = null;
+        latest.pages = (latest.pages || 1) + 1;
+        const more = Boolean(page.hasMore && page.cursor) && latest.pages < CALENDAR_PAGES;
+        latest.next = more ? page.cursor : "";
+        latest.complete = !more;
+      }
+      saveDay(latest);
+      return latest;
+    });
+  }
+
+  // quiet starts no more pages and cuts off the first pages in flight; the
+  // cursor pages in flight go on.
+  quiet() {
+    this.controller.abort();
+    this.openGate();
   }
 
   // stop cuts off every request. A cursor page cut off is lost, so its day
-  // is marked to start over at once rather than look pending.
+  // is marked to start over at once rather than look pending; if the lock
+  // cannot be had at once, the pending mark lapses in
+  // CALENDAR_PENDING_FRESH_MS instead.
   stop() {
     this.controller.abort();
-    for (const [token, date] of this.sending) dropPending(date, token);
+    this.cursorController.abort();
+    this.openGate();
+    for (const [token, { date, cursor }] of this.sending) {
+      withDayLockNow(date, () => dropPendingNow(date, token, cursor));
+    }
     this.sending.clear();
   }
 }
@@ -416,9 +582,11 @@ class Calendar {
 // startCalendar starts reading today's calendar at once, so that media can
 // have it under way while the details and the season list are read: today's
 // first page, or the next page of a day read in part by an earlier call.
-// cal.first settles with today's {date, dates}, or null.
-export function startCalendar(client) {
-  const cal = new Calendar(client);
+// cal.first settles with today's {date, dates}, or null. With
+// options.cursors false, cursor pages wait until announceSeasons runs: until
+// the show is known to have seasons to look for.
+export function startCalendar(client, options = {}) {
+  const cal = new Calendar(client, options);
   cal.done = cal.readDay("");
   return cal;
 }
@@ -445,6 +613,7 @@ export async function announceSeasons(client, seasons, options = {}) {
     cal.stop();
     return out;
   }
+  cal.allowCursors();
 
   const budgetMs =
     typeof options.budgetMs === "number" && options.budgetMs > 0
@@ -490,8 +659,10 @@ export async function announceSeasons(client, seasons, options = {}) {
         if (!order.includes(day)) order.push(day);
       }
     }
+    // Once every match is final no new page starts, but a cursor page in
+    // flight is read to the end while there is time: cut off, it is lost.
     cal.onChange = () => {
-      if (match().every((m) => m.final)) cal.stop();
+      if (match().every((m) => m.final)) cal.quiet();
     };
     cal.onChange();
 

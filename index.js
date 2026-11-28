@@ -632,8 +632,13 @@ export async function media(req) {
     // Each calendar page takes the server about a second, so today's
     // calendar is asked for at once, unless the show is known to have a
     // single season.
+    // An ID that cannot be a show is not looked up at all.
+    if (!/^[0-9]{4,25}$/.test(id)) throw host.error("notFound", "找不到这部剧");
+    // Cursor pages of the calendar wait until the show is known to have
+    // seasons: one with a single season would cut them off, and lose them.
     const knownList = cachedSeasonList(id);
-    const calendar = knownList && knownList.length < 2 ? null : startCalendar(client);
+    const calendar =
+      knownList && knownList.length < 2 ? null : startCalendar(client, { cursors: Boolean(knownList) });
     const detailP = client.getSeriesDetail(id);
     const listAbort = new AbortController();
     const listP = seasonList(makeClient({ signal: listAbort.signal }), id, detailP).catch((err) => {

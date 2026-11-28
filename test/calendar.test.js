@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { installHost } from "./host.js";
+import { calendarServer } from "./fake-hongguo.js";
 import { createRuntimes } from "./runtimes.js";
 import { announceSeasons, seasonsOf, startCalendar } from "../src/seasons.js";
 
@@ -23,7 +24,7 @@ function quietLogs() {
 // fakeCalendar serves pages[date] = [items of page 1, page 2, ...]. Each
 // first page opens a session; a cursor names its session and page, and is
 // good once: sent again, it answers the page after, as the server does.
-function fakeCalendar(pages, { pageMs = 5, device = "dev-1", fail = () => false } = {}) {
+function fakeCalendar(pages, { pageMs = 5, device = "dev-1", fail = () => false, onSend = () => {} } = {}) {
   const log = [];
   const used = new Set();
   let sessions = 0;
@@ -44,6 +45,7 @@ function fakeCalendar(pages, { pageMs = 5, device = "dev-1", fail = () => false 
         session = `s${++sessions}`;
       }
       log.push(cursor ? `${day}:p${page + 1}` : `${day}:p1`);
+      onSend(day, page, cursor);
       await new Promise((resolve, reject) => {
         const t = setTimeout(resolve, typeof pageMs === "function" ? pageMs(day, page) : pageMs);
         signal?.addEventListener("abort", () => {
@@ -126,8 +128,9 @@ test("a cursor page that cannot come back in time is not sent", async () => {
   const pages = { [TODAY]: [[rel("1", "甲")], [rel("200", "剧 第二季")]] };
   const { client, log } = fakeCalendar(pages, { pageMs: 50 });
   await announceSeasons(client, twoSeasons(), { budgetMs: 80 });
-  // Earlier calls found a page takes 1.5 seconds: more than the budget.
-  host().cache.set("hongguo_cal_page_ms", "1500", 600);
+  // Earlier calls found a page takes 2.5 seconds: more than the details
+  // and the season list leave.
+  host().cache.set("hongguo_cal_page_ms", "2500", 600);
   const cal = startCalendar(client);
   await delay(1);
   await announceSeasons(client, twoSeasons(), { budgetMs: 200, calendar: cal });
@@ -250,86 +253,208 @@ test("the days are searched in order, by ID before title within a day", async ()
   assert.equal(out[2].title, "剧 第三季", "an empty season name comes from the calendar");
 });
 
+const record = (fields) => ({
+  date: TODAY, dates: DATES, items: [rel("1", "甲")], pages: 1, next: `${TODAY}|s0|1`,
+  deviceId: "dev-1", startedAt: Date.now(), complete: false, pending: null, ...fields,
+});
+const putDay = (rec) => host().cache.set(`hongguo_cal:${rec.date}`, JSON.stringify(rec), 600);
+const putToday = () => host().cache.set("hongguo_cal:today", JSON.stringify({ date: TODAY, dates: DATES }), 600);
+
+for (const cacheAdd of [true, false]) {
+  const how = cacheAdd ? "with host.cache.add" : "without host.cache.add";
+
+  test(`an old record written back while a cursor page is out does not stall the day (${how})`, async () => {
+    installHost({ cacheAdd });
+    const pages = { [TODAY]: [[rel("1", "甲")], [rel("2", "乙")], [rel("200", "剧 第二季")]] };
+    putToday();
+    const before = record();
+    putDay(before);
+    // Call A read the record (next = page 2) before call B claimed page 2;
+    // A writes it back while B's page 2 is out.
+    const { client, log } = fakeCalendar(pages, {
+      pageMs: 60,
+      onSend: (d, page) => {
+        if (page === 1) putDay(before);
+      },
+    });
+    await announceSeasons(client, twoSeasons(), { budgetMs: 100 });
+    assert.deepEqual(log, [`${TODAY}:p2`]);
+    let rec = day(TODAY);
+    assert.equal(rec.pages, 2, "page 2 counts although the record was written back");
+    assert.equal(rec.next, `${TODAY}|s0|2`);
+    assert.equal(rec.pending, null);
+
+    // The opens after go on reading.
+    const out = await announceSeasons(client, twoSeasons(), { budgetMs: 500 });
+    assert.deepEqual(log, [`${TODAY}:p2`, `${TODAY}:p3`]);
+    assert.equal(out[1].note, "note 200");
+    assert.equal(day(TODAY).complete, true);
+  });
+
+  test(`a cursor page lost after an old record was written back starts the day over (${how})`, async () => {
+    installHost({ cacheAdd });
+    const restore = quietLogs();
+    try {
+      const pages = { [TODAY]: [[rel("1", "甲")], [rel("200", "剧 第二季")]] };
+      putToday();
+      const before = record();
+      putDay(before);
+      let failed = false;
+      const { client, log } = fakeCalendar(pages, {
+        onSend: (d, page) => {
+          if (page === 1 && !failed) putDay(before);
+        },
+        fail: (d, page) => page === 1 && !failed && (failed = true),
+      });
+      await announceSeasons(client, twoSeasons(), { budgetMs: 80 });
+      assert.equal(day(TODAY).next, "", "the lost cursor is not left as the next one");
+      const out = await announceSeasons(client, twoSeasons(), { budgetMs: 500 });
+      assert.deepEqual(log, [`${TODAY}:p2`, `${TODAY}:p1`, `${TODAY}:p2`]);
+      assert.equal(out[1].note, "note 200");
+    } finally {
+      restore();
+    }
+  });
+}
+
+test("a cursor claimed by a call cut off before it marked the day pending starts the day over", async () => {
+  installHost();
+  const pages = { [TODAY]: [[rel("1", "甲")], [rel("200", "剧 第二季")]] };
+  const { client, log } = fakeCalendar(pages);
+  putToday();
+  const next = `${TODAY}|s0|1`;
+  putDay(record({ next }));
+  const claim = `hongguo_cal_cursor:${host().crypto.md5(next)}`;
+
+  // Claimed a second ago: that call may still mark the day; nothing is sent,
+  // above all not the cursor.
+  host().cache.set(claim, `${Date.now() - 1000}:x`, 600);
+  await announceSeasons(client, twoSeasons(), { budgetMs: 300 });
+  assert.deepEqual(log, [], "a claimed cursor is never sent again");
+  assert.equal(day(TODAY).next, next);
+
+  // Claimed 20 seconds ago and still next: that call was cut off.
+  host().cache.set(claim, `${Date.now() - 20_000}:x`, 600);
+  const out = await announceSeasons(client, twoSeasons(), { budgetMs: 500 });
+  assert.deepEqual(log, [`${TODAY}:p1`, `${TODAY}:p2`]);
+  assert.equal(out[1].note, "note 200");
+});
+
+test("cursor pages wait until the show is known to have seasons", async () => {
+  installHost();
+  const pages = { [TODAY]: [[rel("1", "甲")], [rel("200", "剧 第二季")]] };
+  const { client, log } = fakeCalendar(pages);
+  putToday();
+  putDay(record());
+
+  // A show whose season list is not known yet turns out to have one season.
+  let cal = startCalendar(client, { cursors: false });
+  await delay(20);
+  cal.stop();
+  await cal.done;
+  assert.deepEqual(log, [], "the cursor page is not sent");
+  assert.equal(day(TODAY).next, `${TODAY}|s0|1`, "today's cursor is kept for later");
+
+  // One with seasons sends it once they are known.
+  cal = startCalendar(client, { cursors: false });
+  await delay(20);
+  assert.deepEqual(log, []);
+  const out = await announceSeasons(client, twoSeasons(), { budgetMs: 500, calendar: cal });
+  assert.deepEqual(log, [`${TODAY}:p2`]);
+  assert.equal(out[1].note, "note 200");
+});
+
+test("a cursor page in flight is read to the end once every season is matched", async () => {
+  installHost();
+  // Today's first page, cached, has the season by ID: the match is final at
+  // once, while page 2 is out.
+  const pages = { [TODAY]: [[rel("200", "剧 第二季")], [rel("2", "乙")], [rel("3", "丙")]] };
+  const { client, log } = fakeCalendar(pages, { pageMs: 60 });
+  putToday();
+  putDay(record({ items: [rel("200", "剧 第二季")] }));
+  const cal = startCalendar(client);
+  await delay(1);
+  const out = await announceSeasons(client, twoSeasons(), { budgetMs: 500, calendar: cal });
+  assert.equal(out[1].note, "note 200");
+  assert.deepEqual(log, [`${TODAY}:p2`], "no new page is started");
+  const rec = day(TODAY);
+  assert.equal(rec.pages, 2, "the page in flight is kept");
+  assert.equal(rec.next, `${TODAY}|s0|2`);
+});
+
+test("a page taking a little over the budget is still sent before the deadline", async () => {
+  installHost();
+  const pages = { [TODAY]: [[rel("1", "甲")], [rel("200", "剧 第二季")]] };
+  const { client, log } = fakeCalendar(pages);
+  putToday();
+  putDay(record());
+  host().cache.set("hongguo_cal_page_ms", "1100", 600);
+  const cal = startCalendar(client);
+  await delay(1);
+  assert.deepEqual(log, [`${TODAY}:p2`]);
+  await announceSeasons(client, twoSeasons(), { budgetMs: 500, calendar: cal });
+});
+
+test("a newer page replaces the items of the same series and old items lapse", async () => {
+  installHost();
+  const pages = { [TODAY]: [[rel("1", "甲", { note: "新" }), rel("2", "乙")]] };
+  const { client } = fakeCalendar(pages);
+  putToday();
+  // A session cut off long ago left items: one read 11 minutes ago, one
+  // read a minute ago.
+  putDay(
+    record({
+      next: "",
+      pending: { at: Date.now() - 20_000, token: "x" },
+      items: [
+        { ...rel("1", "甲", { note: "旧" }), cachedAt: Date.now() - 60_000 },
+        { ...rel("9", "旧剧"), cachedAt: Date.now() - 11 * 60_000 },
+      ],
+    })
+  );
+  await announceSeasons(client, twoSeasons(), { budgetMs: 300 });
+  const rec = day(TODAY);
+  assert.deepEqual(rec.items.map((r) => [r.seriesId, r.note]), [["1", "新"], ["2", "note 2"]]);
+});
+
+test("pages read by another call while this one reads are kept", async () => {
+  installHost();
+  const pages = { [TODAY]: [[rel("1", "甲")], [rel("2", "乙")], [rel("3", "丙")]] };
+  // While this call's page 2 is out, another call adds an item it read.
+  const { client } = fakeCalendar(pages, {
+    pageMs: 50,
+    onSend: (d, page) => {
+      if (page !== 1) return;
+      const rec = day(TODAY);
+      rec.items.push(rel("8", "别的"));
+      putDay(rec);
+    },
+  });
+  putToday();
+  putDay(record());
+  await announceSeasons(client, twoSeasons(), { budgetMs: 80 });
+  assert.deepEqual(day(TODAY).items.map((r) => r.seriesId), ["1", "8", "2"]);
+
+  // A first page read while another call starts a session keeps its session
+  // and adds the page's items.
+  installHost();
+  const other = fakeCalendar({ [TODAY]: [[rel("1", "甲")], [rel("2", "乙")]] }, {
+    pageMs: 50,
+    onSend: (d, page, cursor) => {
+      if (!cursor) putDay(record({ items: [rel("7", "别的")], next: `${TODAY}|s9|1` }));
+    },
+  });
+  await announceSeasons(other.client, twoSeasons(), { budgetMs: 80 });
+  const rec = day(TODAY);
+  assert.equal(rec.next, `${TODAY}|s9|1`, "the other call's session is kept");
+  assert.deepEqual(rec.items.map((r) => r.seriesId), ["7", "1"]);
+});
+
 // Four opens at once, each in a runtime of its own, share the cached pages.
 test("media opened at once in several runtimes never send a cursor twice", { timeout: 60_000 }, async () => {
-  const sent = [];
-  const twice = [];
-  let sessions = 0;
-  const used = new Set();
-  const handle = async (u) => {
-    const p = u.pathname;
-    if (p.includes("/service/2/device_register/")) {
-      await delay(10);
-      return {
-        body: { device_id_str: "7123456789012345678", install_id_str: "7123456789012345679", new_user: 1 },
-        setCookies: ["ttreq=1$mock; Path=/"],
-      };
-    }
-    if (p.includes("/novel/player/video_detail/v1/")) {
-      await delay(30);
-      return {
-        body: {
-          code: 0,
-          data: {
-            video_data: {
-              series_id_str: "7100000000000001",
-              series_title: "剧 第一季",
-              episode_cnt: 1,
-              is_multi_season: true,
-              season_index: 1,
-              video_list: [{ vid: "7100000000001001", vid_index: 1, duration: 90 }],
-            },
-          },
-        },
-      };
-    }
-    if (p.includes("/reading/bookapi/plan/v1/")) {
-      await delay(20);
-      return {
-        body: {
-          code: 0,
-          data: [
-            {
-              show_type: 547,
-              video_data: [
-                { series_id: "7100000000000001", title: "剧 第一季", season_index: 1, episode_cnt: 60 },
-                { series_id: "7100000000000002", title: "剧 第二季", season_index: 2, episode_cnt: 0 },
-              ],
-            },
-          ],
-        },
-      };
-    }
-    if (p.includes("/reading/user/subscribe/list/v1/")) {
-      const offset = Number(u.searchParams.get("offset") || 0);
-      const session = u.searchParams.get("session_id") || `s${++sessions}`;
-      const date = u.searchParams.get("target_date") || TODAY;
-      const key = `${date}|${session}|${offset}`;
-      if (offset > 0) {
-        sent.push(key);
-        if (used.has(key)) twice.push(key);
-        used.add(key);
-      }
-      await delay(80);
-      const last = offset >= 30;
-      return {
-        body: {
-          code: 0,
-          data: {
-            calendar_schema: { default_date: date, date_list: [TODAY, "20261128"] },
-            has_more: !last,
-            next_offset: offset + 15,
-            session_id: session,
-            subscribe_items:
-              date === "20261128" && last
-                ? [{ item_id: "7100000000000002", name: "剧 第二季", is_online: false, sub_info: "明天上线" }]
-                : [{ item_id: `71000000000099${String(offset).padStart(2, "0")}`, name: `别的剧${offset}`, is_online: false }],
-          },
-        },
-      };
-    }
-    throw new Error(`unexpected ${u}`);
-  };
+  const server = calendarServer({ today: TODAY });
+  const { sent, twice, used } = server;
+  const handle = server.handle;
   for (const cacheAdd of [true, false]) {
     sent.length = 0;
     twice.length = 0;
