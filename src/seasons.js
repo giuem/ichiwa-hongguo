@@ -156,6 +156,7 @@ const DAY_LOCK_PREFIX = "hongguo_cal_lock:";
 const DAY_LOCK_TRIES = 200;
 const DAY_LOCK_WAIT_MS = 5;
 const PAGE_MS_KEY = "hongguo_cal_page_ms";
+const ESTIMATE_DECAY = 0.8;
 const CALENDAR_PENDING_FRESH_MS = 10_000;
 // Without host.cache.add a claim is written, read back after this long, and
 // held only by the last writer.
@@ -355,11 +356,31 @@ class Calendar {
   // starts only when it can come back in time: before the deadline is set
   // (the season list is not in yet), when a page takes at most
   // CALENDAR_PREFETCH_MS; after, when it fits in the time left.
+  //
+  // The estimate only changes when a page comes back. Were it kept as it is
+  // while it keeps every cursor page from starting, a few slow pages would
+  // stop the days read in part for as long as it is cached; so a call that
+  // turns a cursor page down on the estimate, having timed no page itself,
+  // lowers it by a fifth. A page then starts again before long, and its
+  // time sets the estimate right.
   canStart(withCursor) {
     if (this.signal.aborted) return false;
     if (!withCursor) return true;
-    if (!this.deadlineAt) return this.estimate() <= CALENDAR_PREFETCH_MS;
-    return this.deadlineAt - Date.now() >= this.estimate();
+    const room = this.deadlineAt ? this.deadlineAt - Date.now() : CALENDAR_PREFETCH_MS;
+    if (room >= this.estimate()) return true;
+    this.lowerEstimate();
+    return false;
+  }
+
+  lowerEstimate() {
+    if (this.lowered || this.pageMs || !this.cachedPageMs) return;
+    this.lowered = true;
+    this.cachedPageMs = Math.round(this.cachedPageMs * ESTIMATE_DECAY);
+    try {
+      host.cache.set(PAGE_MS_KEY, String(this.cachedPageMs), CALENDAR_CACHE_TTL_SEC);
+    } catch {
+      // Ignore cache errors.
+    }
   }
 
   allowCursors() {

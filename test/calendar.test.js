@@ -142,6 +142,28 @@ test("a cursor page that cannot come back in time is not sent", async () => {
   assert.ok(Number(host().cache.get("hongguo_cal_page_ms")) > 0);
 });
 
+test("an estimate that keeps every cursor page back is lowered until a page goes out", async () => {
+  installHost();
+  // Today has its first page in and a cursor next.
+  const pages = { [TODAY]: [[rel("1", "甲")], [rel("200", "剧 第二季")]] };
+  const { client, log } = fakeCalendar(pages, { pageMs: 5 });
+  putToday();
+  putDay(record());
+  // A few slow pages left an estimate of 5 seconds; pages now take 5 ms.
+  host().cache.set("hongguo_cal_page_ms", "5000", 600);
+  const estimates = [];
+  let out;
+  for (let open = 0; open < 12 && !out?.[1]?.note; open++) {
+    out = await announceSeasons(client, twoSeasons(), { budgetMs: 300 });
+    estimates.push(Number(host().cache.get("hongguo_cal_page_ms")));
+  }
+  assert.equal(out[1].note, "note 200", `estimates: ${estimates.join(", ")}`);
+  assert.deepEqual(log, [`${TODAY}:p2`], "the cursor page goes out once the estimate is low enough");
+  assert.ok(estimates.length > 2, "and not at once");
+  for (let i = 1; i < estimates.length - 1; i++) assert.ok(estimates[i] < estimates[i - 1], "each open lowers it");
+  assert.ok(estimates.at(-1) < estimates.at(-2) * 0.75, "the page that went out brings it down by its own time");
+});
+
 test("a cursor is never sent twice and a failed cursor page is not retried", async () => {
   installHost();
   const restore = quietLogs();
@@ -453,7 +475,7 @@ test("pages read by another call while this one reads are kept", async () => {
 });
 
 // Four opens at once, each in a runtime of its own, share the cached pages.
-test("media opened at once in several runtimes never send a cursor twice", { timeout: 60_000 }, async () => {
+test("media opened at once in several runtimes never send a cursor twice", { timeout: 120_000 }, async () => {
   const server = calendarServer({ today: TODAY });
   const { sent, twice, used } = server;
   const handle = server.handle;
@@ -474,11 +496,18 @@ test("media opened at once in several runtimes never send a cursor twice", { tim
       assert.equal(today.pending, null);
       assert.ok(sent.length >= 2, `cursor pages sent: ${sent.join(", ")}`);
       assert.deepEqual(twice, [], "no cursor is sent twice");
+      // A page cut off while another call held the day's lock leaves its
+      // pending mark, and a record written back over a claim leaves a
+      // claimed cursor next; either lapses in CALENDAR_PENDING_FRESH_MS (10
+      // s), so the opens go on a while longer than that.
       let note = "";
-      for (let i = 0; i < 10 && !note; i++) {
+      const until = Date.now() + 25_000;
+      while (!note && Date.now() < until) {
         note = (await rt.call("media", { id: "7100000000000001" })).seasons[1].note || "";
+        if (!note) await new Promise((r) => setTimeout(r, 200));
       }
-      assert.match(note, /明天上线/);
+      const state = ["hongguo_cal:20261128", "hongguo_cal_page_ms"].map((k) => `${k} = ${rt.host.cache.get(k)}`);
+      assert.match(note, /明天上线/, `no note (${cacheAdd ? "with" : "without"} add); ${state.join("; ")}`);
       assert.deepEqual(twice, [], "no cursor is sent twice");
     } finally {
       await rt.close();
