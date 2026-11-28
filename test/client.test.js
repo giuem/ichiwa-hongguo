@@ -492,3 +492,87 @@ test("the device lock keeps real time whatever the client's clock says", async (
     logs.restore();
   }
 });
+
+test("a calendar cursor page is sent once, never retried, and only on its own device", async () => {
+  installHost();
+  const logs = captureLogs();
+  let failCursor = true;
+  const { state, fetchFn } = fakeServer((u) => {
+    if (!u.pathname.includes("/reading/user/subscribe/list/v1/")) throw new Error(`unexpected ${u}`);
+    const offset = Number(u.searchParams.get("offset") || 0);
+    if (offset > 0 && failCursor) return mockResponse({}, { status: 502 });
+    return mockResponse({
+      code: 0,
+      data: {
+        calendar_schema: { default_date: "20261127", date_list: ["20261127"] },
+        has_more: true,
+        next_offset: offset + 15,
+        session_id: "sess",
+        subscribe_items: [{ item_id: `71000000000099${offset}`, name: "剧", is_online: false }],
+      },
+    });
+  });
+  const restore = withFetch(fetchFn);
+  const pages = () => state.requests.filter((r) => r.url.pathname.includes("/subscribe/list/")).length;
+  try {
+    const client = new HongguoClient({ fetch: fetchFn });
+    const first = await client.newReleases({});
+    assert.ok(first.cursor);
+    assert.equal(pages(), 1);
+
+    // A cursor page that fails is not sent again: the server would take a
+    // second send as the next page.
+    await assert.rejects(client.newReleases({ cursor: first.cursor, deviceId: first.deviceId }));
+    assert.equal(pages(), 2, "the failed cursor page is sent once");
+    assert.equal(state.regs, 1, "and the device is not replaced for it");
+
+    // A cursor is bound to the device it was issued to.
+    failCursor = false;
+    await assert.rejects(
+      client.newReleases({ cursor: first.cursor, deviceId: "7999999999999999999" }),
+      /another device/
+    );
+    assert.equal(pages(), 2, "a cursor of another device is not sent");
+
+    // A first page has no cursor to lose and is retried.
+    failCursor = true;
+    let failFirst = 1;
+    const { fetchFn: flaky } = fakeServer((u) => (failFirst-- > 0 ? mockResponse({}, { status: 502 }) : fetchFn(u.href)));
+    const again = await new HongguoClient({ fetch: flaky }).newReleases({});
+    assert.ok(again.cursor);
+  } finally {
+    restore();
+    logs.restore();
+  }
+});
+
+for (const cacheAdd of [true, false]) {
+  test(`a device registered just before the lock is had is reused (${cacheAdd ? "with" : "without"} host.cache.add)`, async () => {
+    const host = installHost({ cacheAdd });
+    const { state, fetchFn } = fakeServer(() => mockResponse(""));
+    const restore = withFetch(fetchFn);
+    const logs = captureLogs();
+    try {
+      await new HongguoClient({ fetch: fetchFn }).ensureGuest(true);
+      assert.equal(state.regs, 1);
+      const KEY = "hongguo_device_profile";
+      const saved = host.storage.get(KEY);
+      assert.ok(saved, `the profile is stored under ${KEY}`);
+      host.storage.delete(KEY);
+      // Another call finishes registering and lets the lock go between this
+      // call's last look at the profile and its taking the lock.
+      const take = cacheAdd ? "add" : "set";
+      const orig = host.cache[take];
+      host.cache[take] = (key, ...rest) => {
+        if (key === "hongguo_device_rotating" && !host.storage.get(KEY)) host.storage.set(KEY, saved);
+        return orig(key, ...rest);
+      };
+      const p = await new HongguoClient({ fetch: fetchFn }).ensureGuest(true);
+      assert.equal(p.device_id_str, "710000000000000001");
+      assert.equal(state.regs, 1, "no second device is registered");
+    } finally {
+      logs.restore();
+      restore();
+    }
+  });
+}
