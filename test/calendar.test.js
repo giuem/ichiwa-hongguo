@@ -295,13 +295,15 @@ for (const cacheAdd of [true, false]) {
     putDay(before);
     // Call A read the record (next = page 2) before call B claimed page 2;
     // A writes it back while B's page 2 is out.
+    // Page 2 takes 300 ms of a 600 ms budget: it comes back in time even
+    // under load, and leaves too little for page 3 to start.
     const { client, log } = fakeCalendar(pages, {
-      pageMs: 60,
+      pageMs: 300,
       onSend: (d, page) => {
         if (page === 1) putDay(before);
       },
     });
-    await announceSeasons(client, twoSeasons(), { budgetMs: 100 });
+    await announceSeasons(client, twoSeasons(), { budgetMs: 600 });
     assert.deepEqual(log, [`${TODAY}:p2`]);
     let rec = day(TODAY);
     assert.equal(rec.pages, 2, "page 2 counts although the record was written back");
@@ -309,7 +311,7 @@ for (const cacheAdd of [true, false]) {
     assert.equal(rec.pending, null);
 
     // The opens after go on reading.
-    const out = await announceSeasons(client, twoSeasons(), { budgetMs: 500 });
+    const out = await announceSeasons(client, twoSeasons(), { budgetMs: 1000 });
     assert.deepEqual(log, [`${TODAY}:p2`, `${TODAY}:p3`]);
     assert.equal(out[1].note, "note 200");
     assert.equal(day(TODAY).complete, true);
@@ -330,7 +332,7 @@ for (const cacheAdd of [true, false]) {
         },
         fail: (d, page) => page === 1 && !failed && (failed = true),
       });
-      await announceSeasons(client, twoSeasons(), { budgetMs: 80 });
+      await announceSeasons(client, twoSeasons(), { budgetMs: 300 });
       assert.equal(day(TODAY).next, "", "the lost cursor is not left as the next one");
       const out = await announceSeasons(client, twoSeasons(), { budgetMs: 500 });
       assert.deepEqual(log, [`${TODAY}:p2`, `${TODAY}:p1`, `${TODAY}:p2`]);
