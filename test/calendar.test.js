@@ -295,15 +295,15 @@ for (const cacheAdd of [true, false]) {
     putDay(before);
     // Call A read the record (next = page 2) before call B claimed page 2;
     // A writes it back while B's page 2 is out.
-    // Page 2 takes 300 ms of a 600 ms budget: it comes back in time even
-    // under load, and leaves too little for page 3 to start.
+    // Page 2 takes 300 ms of a 500 ms budget: it comes back in time even
+    // under load, and leaves less than a page for page 3 to start.
     const { client, log } = fakeCalendar(pages, {
       pageMs: 300,
       onSend: (d, page) => {
         if (page === 1) putDay(before);
       },
     });
-    await announceSeasons(client, twoSeasons(), { budgetMs: 600 });
+    await announceSeasons(client, twoSeasons(), { budgetMs: 500 });
     assert.deepEqual(log, [`${TODAY}:p2`]);
     let rec = day(TODAY);
     assert.equal(rec.pages, 2, "page 2 counts although the record was written back");
