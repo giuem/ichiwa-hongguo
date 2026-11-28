@@ -152,12 +152,23 @@ test("a filter cursor sent twice gets the same page", async () => {
     // Reading on from page 2 records page 2's IDs as seen.
     const third = await plugin.collection({ id: "filter", cursor: second.cursor });
     assert.ok(third.cursor);
-    // The host asks for page 2 again: the same offset and the same seen IDs.
+    // The host asks for page 2 again. The server would send the next batch
+    // (this fake, like the real one, answers each request with new items),
+    // so the page comes from the cache and nothing is sent.
+    const sent = bodies.length;
+    const again = await plugin.collection({ id: "filter", cursor: first.cursor });
+    assert.equal(bodies.length, sent, "the page sent again is not asked for again");
+    assert.deepEqual(again.items, second.items);
+    assert.equal(again.cursor, second.cursor);
+    // With the page gone from the cache, the request sent is the same one:
+    // the same offset and the same seen IDs.
+    host.cache.delete(`hongguo_page:filter:${host.crypto.md5(first.cursor)}`);
     await plugin.collection({ id: "filter", cursor: first.cursor });
-    const again = bodies.at(-1);
-    assert.equal(again.offset, sentSecond.offset);
-    assert.equal(again.filter_ids, sentSecond.filter_ids);
-    assert.equal(again.filter_ids, first.items.map((i) => i.id).join(","));
+    const resent = bodies.at(-1);
+    assert.equal(bodies.length, sent + 1);
+    assert.equal(resent.offset, sentSecond.offset);
+    assert.equal(resent.filter_ids, sentSecond.filter_ids);
+    assert.equal(resent.filter_ids, first.items.map((i) => i.id).join(","));
   } finally {
     restore();
   }

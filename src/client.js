@@ -109,6 +109,11 @@ const DURATION_CACHE_PREFIX = "hongguo_ep_dur:";
 const DURATION_CACHE_TTL_SEC = 3600;
 const SEEN_CACHE_PREFIX = "hongguo_seen:";
 const SEEN_CACHE_TTL_SEC = 1800;
+// A filter or ranking page asked for with a cursor is kept under the md5 of
+// the cursor: the server remembers per session what it has sent, so the
+// same request sent again gets the next batch, not the same page.
+const CURSOR_PAGE_PREFIX = "hongguo_page:";
+const CURSOR_PAGE_TTL_SEC = 1800;
 const MAX_CACHED_SEEN = 4000;
 const DEVICE_ROTATE_LOCK_KEY = "hongguo_device_rotating";
 // The lock lapses this long after it was last renewed: a call cancelled
@@ -1299,6 +1304,33 @@ export class HongguoClient {
     return key;
   }
 
+  // _cursorPage returns the page kept for a cursor of kind, or null.
+  _cursorPage(kind, cursor) {
+    if (!cursor) return null;
+    try {
+      const raw = host.cache.get(`${CURSOR_PAGE_PREFIX}${kind}:${host.crypto.md5(cursor)}`);
+      const page = raw ? JSON.parse(raw) : null;
+      return page && Array.isArray(page.items) ? page : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // _keepCursorPage keeps the page a cursor of kind got, so that the cursor
+  // sent again gets the same page.
+  _keepCursorPage(kind, cursor, page) {
+    if (!cursor) return;
+    try {
+      host.cache.set(
+        `${CURSOR_PAGE_PREFIX}${kind}:${host.crypto.md5(cursor)}`,
+        JSON.stringify(page),
+        CURSOR_PAGE_TTL_SEC
+      );
+    } catch {
+      // Too big or no room: the cursor sent again asks the server.
+    }
+  }
+
   async shortFilter(q = {}) {
     return this._withFreshDevice(false, async (ctx) => {
       let selections = q.selections || {};
@@ -1318,6 +1350,8 @@ export class HongguoClient {
           throw new Error("cursor continues a different filter");
         }
       }
+      const kept = this._cursorPage("filter", q.cursor);
+      if (kept) return kept;
       const seen = this._loadSeen(cur);
       const genre =
         Array.isArray(selections.genre) && selections.genre.length === 1
@@ -1340,7 +1374,9 @@ export class HongguoClient {
           selections,
         });
       }
-      return { items: res.items, hasMore: res.hasMore, cursor };
+      const page = { items: res.items, hasMore: res.hasMore, cursor };
+      this._keepCursorPage("filter", q.cursor, page);
+      return page;
     });
   }
 
@@ -1357,6 +1393,8 @@ export class HongguoClient {
         board = cur.board;
       }
       if (!content) content = "all";
+      const kept = this._cursorPage("rank", q.cursor);
+      if (kept) return kept;
       const seen = this._loadSeen(cur);
       const p = await this.ensureGuest(true, ctx);
       const ticket = this.clock();
@@ -1402,7 +1440,7 @@ export class HongguoClient {
           board: outBoard,
         });
       }
-      return {
+      const page = {
         contents: res.contents,
         content: outContent,
         board: outBoard,
@@ -1411,6 +1449,8 @@ export class HongguoClient {
         hasMore: res.hasMore,
         cursor,
       };
+      this._keepCursorPage("rank", q.cursor, page);
+      return page;
     });
   }
 

@@ -226,12 +226,21 @@ test("a ranking cursor sent twice gets the same page and the same places", async
     const second = await plugin.collection({ id: "rank", cursor: first.cursor });
     const sentSecond = requests.at(-1);
     await plugin.collection({ id: "rank", cursor: second.cursor });
+    // The host asks for page 2 again: it comes from the cache, nothing is
+    // sent, and the places are the same.
+    const sent = requests.length;
     const again = await plugin.collection({ id: "rank", cursor: first.cursor });
+    assert.equal(requests.length, sent, "the page sent again is not asked for again");
+    assert.deepEqual(again, second);
+    // With the page gone from the cache, the request sent is the same one.
+    host.cache.delete(`hongguo_page:rank:${host.crypto.md5(first.cursor)}`);
+    const resent = await plugin.collection({ id: "rank", cursor: first.cursor });
     const sentAgain = requests.at(-1);
+    assert.equal(requests.length, sent + 1);
     assert.equal(sentAgain.get("offset"), sentSecond.get("offset"));
     assert.equal(sentAgain.get("filter_ids"), sentSecond.get("filter_ids"));
     assert.equal(sentAgain.get("filter_ids"), "7100000000000100");
-    assert.deepEqual(again.items, second.items);
+    assert.deepEqual(resent.items, second.items);
   } finally {
     restore();
   }
