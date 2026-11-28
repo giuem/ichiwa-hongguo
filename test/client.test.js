@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import "./net.js";
+
 import { installHost } from "./host.js";
 import * as plugin from "../index.js";
 import { HongguoClient } from "../src/client.js";
@@ -354,16 +356,23 @@ test("errors shown to users are short Chinese sentences and details go to the lo
   }
 });
 
-test("media with a malformed ID is notFound in Chinese", async () => {
+test("media with a malformed ID is notFound in Chinese and sends nothing", async () => {
   installHost();
   const logs = captureLogs();
+  const { state, fetchFn } = fakeServer(() => mockResponse({ code: 0, data: {} }));
+  const restore = withFetch(fetchFn);
   try {
-    await assert.rejects(plugin.media({ id: "abc" }), (err) => {
-      assert.equal(err.code, "notFound");
-      assert.equal(err.message, "找不到这部剧");
-      return true;
-    });
+    for (const id of ["abc", "", "123", "7100000000000001x", "../7100000000000001"]) {
+      await assert.rejects(plugin.media({ id }), (err) => {
+        assert.equal(err.code, "notFound");
+        assert.equal(err.message, "找不到这部剧");
+        return true;
+      });
+    }
+    await delay(50);
+    assert.deepEqual(state.requests.map((r) => r.url.pathname), [], "no request, not even a device registration");
   } finally {
+    restore();
     logs.restore();
   }
 });

@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import "./net.js";
+
 import { createRuntimes } from "./runtimes.js";
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));

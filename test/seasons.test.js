@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import "./net.js";
+
 import { installHost } from "./host.js";
 import * as plugin from "../index.js";
 import { announceSeasons, CALENDAR_PARALLEL, seasonsOf, startCalendar } from "../src/seasons.js";

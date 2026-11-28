@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import "./net.js";
+
 import { installHost } from "./host.js";
 import { calendarServer } from "./fake-hongguo.js";
 import { createRuntimes } from "./runtimes.js";

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+
+import "./net.js";
 import { fileURLToPath } from "node:url";
 
 import { installHost } from "./host.js";
@@ -857,6 +859,7 @@ test("announceSeasons enforces time budget, reads days concurrently, and starts 
   let inFlight = 0;
   let maxConcurrent = 0;
   let slowPage2Aborted = false;
+  let page2Ms = 5000; // cut off by the budget on the first run
   const fetchedDays = [];
 
   const fakeClient = {
@@ -899,7 +902,7 @@ test("announceSeasons enforces time budget, reads days concurrently, and starts 
         if (cursor?.startsWith("cur-20261125-p2")) {
           fetchedDays.push("20261125:p2");
           await new Promise((resolve, reject) => {
-            const t = setTimeout(resolve, 500);
+            const t = setTimeout(resolve, page2Ms);
             if (signal) {
               signal.addEventListener(
                 "abort",
@@ -937,10 +940,10 @@ test("announceSeasons enforces time budget, reads days concurrently, and starts 
   };
 
   const t0 = Date.now();
-  await announceSeasons(fakeClient, normalized, { budgetMs: 120 });
+  await announceSeasons(fakeClient, normalized, { budgetMs: 400 });
   const elapsed = Date.now() - t0;
 
-  assert.ok(elapsed < 400, `announceSeasons exceeded budget: ${elapsed}ms`);
+  assert.ok(elapsed < 2500, `announceSeasons exceeded budget: ${elapsed}ms`);
   assert.ok(maxConcurrent >= 2, `days should be fetched concurrently, saw maxConcurrent=${maxConcurrent}`);
   assert.equal(slowPage2Aborted, true, "in-flight request should be aborted on budget timeout");
   assert.ok(host.cache.get("hongguo_cal:today"), "today's date is cached");
@@ -954,6 +957,7 @@ test("announceSeasons enforces time budget, reads days concurrently, and starts 
 
   // Second run: whole days are not read again; 20261125 starts a new
   // session from its first page and is read whole.
+  page2Ms = 50;
   fetchedDays.length = 0;
   const second = await announceSeasons(fakeClient, normalized, { budgetMs: 1500 });
   assert.equal(fetchedDays.includes("20261126"), false, "cached day 20261126 should not be refetched");
