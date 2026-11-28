@@ -42,7 +42,7 @@ func AssembleMedusaV5Fixed(query string, body []byte, ts uint32, deviceID string
 	return assembleMedusaV5(in, deviceID, env, rnd), true
 }
 func ArgusHeader(query string, body []byte, ts, nonce uint32, aid, deviceID, installID string) string {
-	var bodyMD5 [16]byte
+	bodyMD5 := [16]byte{}
 	if len(body) > 0 {
 		bodyMD5 = md5Raw(body)
 	}
