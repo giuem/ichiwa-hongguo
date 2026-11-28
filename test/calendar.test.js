@@ -487,14 +487,25 @@ test("media opened at once in several runtimes never send a cursor twice", { tim
     used.clear();
     const rt = createRuntimes({ handle, cacheAdd });
     try {
-      // Opens go on until today is whole; under load that may take more.
-      for (let round = 0; round < 10; round++) {
+      // Opens go on until today is whole. Under load that may take more,
+      // up to the ten seconds a pending mark or a claim left behind by a
+      // page cut off takes to lapse.
+      const until = Date.now() + 25_000;
+      let rounds = 0;
+      for (;;) {
         await rt.warm(4);
         await Promise.all([1, 2, 3, 4].map(() => rt.call("media", { id: "7100000000000001" })));
-        if (round >= 2 && JSON.parse(rt.host.cache.get(`hongguo_cal:${TODAY}`) || "{}").complete) break;
+        rounds++;
+        const whole = JSON.parse(rt.host.cache.get(`hongguo_cal:${TODAY}`) || "{}").complete;
+        if ((rounds >= 3 && whole) || Date.now() > until) break;
       }
       const today = JSON.parse(rt.host.cache.get(`hongguo_cal:${TODAY}`));
-      assert.equal(today.complete, true, "today read whole between the opens");
+      assert.equal(
+        today.complete,
+        true,
+        `today read whole between the opens (${cacheAdd ? "with" : "without"} add, ${rounds} rounds): ` +
+          `${JSON.stringify(today)}; page ms ${rt.host.cache.get("hongguo_cal_page_ms")}`
+      );
       assert.equal(today.pending, null);
       assert.ok(sent.length >= 2, `cursor pages sent: ${sent.join(", ")}`);
       assert.deepEqual(twice, [], "no cursor is sent twice");
@@ -503,8 +514,8 @@ test("media opened at once in several runtimes never send a cursor twice", { tim
       // claimed cursor next; either lapses in CALENDAR_PENDING_FRESH_MS (10
       // s), so the opens go on a while longer than that.
       let note = "";
-      const until = Date.now() + 25_000;
-      while (!note && Date.now() < until) {
+      const noteUntil = Date.now() + 25_000;
+      while (!note && Date.now() < noteUntil) {
         note = (await rt.call("media", { id: "7100000000000001" })).seasons[1].note || "";
         if (!note) await new Promise((r) => setTimeout(r, 200));
       }

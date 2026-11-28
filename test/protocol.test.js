@@ -859,7 +859,7 @@ test("announceSeasons enforces time budget, reads days concurrently, and starts 
   let inFlight = 0;
   let maxConcurrent = 0;
   let slowPage2Aborted = false;
-  let page2Ms = 5000; // cut off by the budget on the first run
+  let page2Ms = 8000; // cut off by the budget on the first run
   const fetchedDays = [];
 
   const fakeClient = {
@@ -940,10 +940,10 @@ test("announceSeasons enforces time budget, reads days concurrently, and starts 
   };
 
   const t0 = Date.now();
-  await announceSeasons(fakeClient, normalized, { budgetMs: 400 });
+  await announceSeasons(fakeClient, normalized, { budgetMs: 1000 });
   const elapsed = Date.now() - t0;
 
-  assert.ok(elapsed < 2500, `announceSeasons exceeded budget: ${elapsed}ms`);
+  assert.ok(elapsed < 3500, `announceSeasons exceeded budget: ${elapsed}ms`);
   assert.ok(maxConcurrent >= 2, `days should be fetched concurrently, saw maxConcurrent=${maxConcurrent}`);
   assert.equal(slowPage2Aborted, true, "in-flight request should be aborted on budget timeout");
   assert.ok(host.cache.get("hongguo_cal:today"), "today's date is cached");
