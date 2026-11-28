@@ -76,7 +76,9 @@ test("media reads the details and the season list at once and caches the list bu
     }
     if (u.pathname.includes("/novel/player/video_detail/v1/")) {
       counts.detail++;
-      await delay(150);
+      // Long enough that the list and the calendar, which wait for the
+      // device this call registers, are asked for first even under load.
+      await delay(600);
       detailDone = Date.now();
       return mockResponse({
         code: 0,

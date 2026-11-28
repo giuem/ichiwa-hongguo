@@ -31,12 +31,14 @@ async function once(cacheAdd) {
       );
     }
     const stuck = [];
+    let pending = 0;
     for (const date of DAYS) {
       const rec = JSON.parse(rt.host.cache.get(`hongguo_cal:${date}`) || "null");
+      if (rec?.pending) pending++;
       if (!rec?.next || rec.pending) continue;
       if (rt.host.cache.get(`hongguo_cal_cursor:${rt.host.crypto.md5(rec.next)}`)) stuck.push(date);
     }
-    return { stuck, twice: server.twice.length, sent: server.sent.length };
+    return { stuck, pending, twice: server.twice.length, sent: server.sent.length };
   } finally {
     await rt.close();
   }
@@ -46,6 +48,7 @@ for (const cacheAdd of [true, false]) {
   const t = Date.now();
   let done = 0;
   let stuckRuns = 0;
+  let pendingRuns = 0;
   let twice = 0;
   let sent = 0;
   const worker = async () => {
@@ -53,6 +56,7 @@ for (const cacheAdd of [true, false]) {
       done++;
       const r = await once(cacheAdd);
       if (r.stuck.length > 0) stuckRuns++;
+      if (r.pending > 0) pendingRuns++;
       twice += r.twice;
       sent += r.sent;
     }
@@ -60,6 +64,7 @@ for (const cacheAdd of [true, false]) {
   await Promise.all(Array.from({ length: parallel }, worker));
   process.stdout.write(
     `${cacheAdd ? "with" : "without"} host.cache.add: ${runs} runs, ${stuckRuns} with a stuck day, ` +
+      `${pendingRuns} with a pending mark left (it lapses in 10 s), ` +
       `${twice} cursors sent twice, ${sent} cursor pages in all, ${Math.round((Date.now() - t) / 1000)}s\n`
   );
   if (stuckRuns > 0 || twice > 0) process.exitCode = 1;
