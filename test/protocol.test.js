@@ -397,19 +397,10 @@ test("plugin manifest and moejs sandbox constraints", () => {
   assert.ok(fs.existsSync(path.join(ROOT, manifest.icon)));
   assert.ok(Array.isArray(manifest.permissions?.network) && manifest.permissions.network.length > 0);
 
-  // Every required export and declared capability must be an exported function.
-  for (const fn of ["navigation", "collection", "media", "play"]) {
-    assert.equal(typeof plugin[fn], "function", `missing required export ${fn}`);
-  }
-  const capMap = {
-    search: "search",
-    "search.suggest": "suggest",
-    "search.home": "searchHome",
-    danmaku: "danmaku",
-    refresh: "refresh",
-  };
-  for (const cap of manifest.capabilities) {
-    assert.equal(typeof plugin[capMap[cap]], "function", `missing export for capability ${cap}`);
+  // Ichiwa reads what the plugin can do from its exports.
+  assert.equal(manifest.capabilities, undefined);
+  for (const fn of ["navigation", "collection", "media", "play", "search", "suggest", "searchHome", "danmaku", "refresh"]) {
+    assert.equal(typeof plugin[fn], "function", `missing export ${fn}`);
   }
 
   // Verify no forbidden APIs or Node imports in index.js or src/.
