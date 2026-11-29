@@ -795,8 +795,7 @@ export async function play(req) {
     const prefer = req?.prefer || {};
     streams.sort((a, b) => rankStreamScore(b, prefer) - rankStreamScore(a, prefer));
 
-    // The hosts the streams come from, so a CDN outside permissions.network
-    // shows up in the plugin's log.
+    // The hosts the streams come from, for the plugin's log.
     const hosts = new Set();
     for (const s of streams) {
       for (const u of [s.url, ...(s.backupUrls || [])]) {
