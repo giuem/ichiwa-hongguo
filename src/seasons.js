@@ -341,7 +341,7 @@ class Calendar {
     this.days = new Map(); // date -> {items, settled}
     this.today = null; // {date, dates}
     this.onChange = null;
-    this.sending = new Map(); // token -> {date, cursor} of the cursor pages in flight
+    this.sending = new Map(); // token -> {date, cursor, at} of the cursor pages in flight
     this.first = new Promise((resolve) => {
       this.settleFirst = resolve;
     });
@@ -357,27 +357,30 @@ class Calendar {
   // (the season list is not in yet), when a page takes at most
   // CALENDAR_PREFETCH_MS; after, when it fits in the time left.
   //
-  // The estimate only changes when a page comes back. Were it kept as it is
-  // while it keeps every cursor page from starting, a few slow pages would
-  // stop the days read in part for as long as it is cached; so a call that
-  // turns a cursor page down on the estimate, having timed no page itself,
-  // lowers it by a fifth. A page then starts again before long, and its
-  // time sets the estimate right.
+  // The estimate only changes when a page comes back or is cut off. Were it
+  // kept as it is while it keeps every cursor page from starting, a few slow
+  // pages would stop the days read in part for as long as it is cached; so a
+  // call that turns a cursor page down on the estimate before the deadline
+  // is set, having timed no page itself, lowers it by a fifth for the calls
+  // after. This call keeps the estimate it had: lowered at once, it would
+  // let the next days send cursor pages that cannot come back in time. A
+  // page then starts again before long, and its time sets the estimate
+  // right. After the deadline is set, a page turned down says only that
+  // little time is left.
   canStart(withCursor) {
     if (this.signal.aborted) return false;
     if (!withCursor) return true;
     const room = this.deadlineAt ? this.deadlineAt - Date.now() : CALENDAR_PREFETCH_MS;
     if (room >= this.estimate()) return true;
-    this.lowerEstimate();
+    if (!this.deadlineAt) this.lowerEstimate();
     return false;
   }
 
   lowerEstimate() {
     if (this.lowered || this.pageMs || !this.cachedPageMs) return;
     this.lowered = true;
-    this.cachedPageMs = Math.round(this.cachedPageMs * ESTIMATE_DECAY);
     try {
-      host.cache.set(PAGE_MS_KEY, String(this.cachedPageMs), CALENDAR_CACHE_TTL_SEC);
+      host.cache.set(PAGE_MS_KEY, String(Math.round(this.cachedPageMs * ESTIMATE_DECAY)), CALENDAR_CACHE_TTL_SEC);
     } catch {
       // Ignore cache errors.
     }
@@ -388,19 +391,37 @@ class Calendar {
     this.openGate();
   }
 
-  async timed(fn) {
+  // timed runs a page and times it. A page cut off by signal took at least
+  // as long as it ran: that time is a floor under the estimate, which a
+  // page timed only when it comes back would leave too low when pages are
+  // slow, and the cursor pages sent on it would be cut off and lost.
+  async timed(fn, signal) {
     const t = Date.now();
-    const out = await fn();
+    let out;
+    try {
+      out = await fn();
+    } catch (err) {
+      if (signal?.aborted) this.timeFloor(Date.now() - t);
+      throw err;
+    }
     const ms = Date.now() - t;
     this.pageMs = Math.max(this.pageMs, ms);
-    const smoothed = this.cachedPageMs ? Math.round(this.cachedPageMs * 0.7 + ms * 0.3) : ms;
-    this.cachedPageMs = smoothed;
+    this.saveEstimate(this.cachedPageMs ? Math.round(this.cachedPageMs * 0.7 + ms * 0.3) : ms);
+    return out;
+  }
+
+  timeFloor(ms) {
+    this.pageMs = Math.max(this.pageMs, ms);
+    if (ms > this.cachedPageMs) this.saveEstimate(ms);
+  }
+
+  saveEstimate(ms) {
+    this.cachedPageMs = ms;
     try {
-      host.cache.set(PAGE_MS_KEY, String(smoothed), CALENDAR_CACHE_TTL_SEC);
+      host.cache.set(PAGE_MS_KEY, String(ms), CALENDAR_CACHE_TTL_SEC);
     } catch {
       // Ignore cache errors.
     }
-    return out;
   }
 
   day(date) {
@@ -451,7 +472,9 @@ class Calendar {
           if (!this.cursorsAllowed) {
             await this.gate;
             if (this.signal.aborted) break;
+            // Another call may have read on meanwhile, even to the end.
             rec = loadDay(known);
+            if (rec) this.absorb(known, rec.items);
             continue;
           }
           if (!this.canStart(true)) break;
@@ -465,7 +488,10 @@ class Calendar {
         if (firstPages++ > 0 || !this.canStart(false)) break;
         let page;
         try {
-          page = await this.timed(() => this.client.newReleases({ date: date || "", signal: this.signal }));
+          page = await this.timed(
+            () => this.client.newReleases({ date: date || "", signal: this.signal }),
+            this.signal
+          );
         } catch {
           break;
         }
@@ -545,11 +571,13 @@ class Calendar {
       return rec;
     });
     if (!rec) return null;
-    this.sending.set(token, { date, cursor });
+    this.sending.set(token, { date, cursor, at: Date.now() });
     let page;
     try {
-      page = await this.timed(() =>
-        this.client.newReleases({ cursor, deviceId: rec.deviceId, signal: this.cursorController.signal })
+      const signal = this.cursorController.signal;
+      page = await this.timed(
+        () => this.client.newReleases({ cursor, deviceId: rec.deviceId, signal }),
+        signal
       );
     } catch {
       this.sending.delete(token);
@@ -588,12 +616,16 @@ class Calendar {
   // stop cuts off every request. A cursor page cut off is lost, so its day
   // is marked to start over at once rather than look pending; if the lock
   // cannot be had at once, the pending mark lapses in
-  // CALENDAR_PENDING_FRESH_MS instead.
+  // CALENDAR_PENDING_FRESH_MS instead. The time it ran is a floor under the
+  // estimate, noted here and not when its request gives up: the call may be
+  // over by then.
   stop() {
     this.controller.abort();
     this.cursorController.abort();
     this.openGate();
-    for (const [token, { date, cursor }] of this.sending) {
+    const now = Date.now();
+    for (const [token, { date, cursor, at }] of this.sending) {
+      this.timeFloor(now - at);
       withDayLockNow(date, () => dropPendingNow(date, token, cursor));
     }
     this.sending.clear();

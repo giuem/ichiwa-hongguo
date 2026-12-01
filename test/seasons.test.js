@@ -5,6 +5,7 @@ import "./net.js";
 
 import { installHost } from "./host.js";
 import * as plugin from "../index.js";
+import { encodeShortCursor } from "../src/protocol/cursor.js";
 import { announceSeasons, CALENDAR_PARALLEL, seasonsOf, startCalendar } from "../src/seasons.js";
 
 function mockResponse(body, { setCookies = [] } = {}) {
@@ -272,6 +273,113 @@ test("media waits at most a second for the season list once the details are in",
     }
   } finally {
     globalThis.fetch = origFetch;
+    restoreLogs();
+  }
+});
+
+// mediaServer answers media's requests: the details after detailMs, the
+// season list (seasons of it) after 50ms, and today's calendar, whose first
+// page has a next page. Cursor pages are logged with when they were sent.
+function mediaServer({ seasons, detailMs = 0 }) {
+  const log = { cursorPages: [], detailDone: 0 };
+  const fetch = async (url) => {
+    const u = new URL(url);
+    if (u.pathname.includes("/service/2/device_register/")) {
+      return mockResponse(
+        { device_id_str: "7123456789012345678", install_id_str: "7123456789012345679", new_user: 1 },
+        { setCookies: ["ttreq=1$mock; Path=/"] }
+      );
+    }
+    if (u.pathname.includes("/novel/player/video_detail/v1/")) {
+      await delay(detailMs);
+      log.detailDone = Date.now();
+      return mockResponse({
+        code: 0,
+        data: {
+          video_data: {
+            series_id_str: "7100000000000001",
+            series_title: "家里家外 第一季",
+            episode_cnt: 1,
+            is_multi_season: seasons > 1,
+            season_index: 1,
+            video_list: [{ vid: "7100000000001001", vid_index: 1, duration: 90 }],
+          },
+        },
+      });
+    }
+    if (u.pathname.includes("/reading/bookapi/plan/v1/")) {
+      await delay(50);
+      const list = [];
+      for (let i = 1; i <= seasons; i++) {
+        list.push({ series_id: `710000000000000${i}`, title: `家里家外${i}`, season_index: i, episode_cnt: i === 1 ? 60 : 0 });
+      }
+      return mockResponse({ code: 0, data: [{ show_type: 547, video_data: list }] });
+    }
+    if (u.pathname.includes("/reading/user/subscribe/list/v1/")) {
+      const offset = Number(u.searchParams.get("offset") || 0);
+      if (offset > 0) log.cursorPages.push(Date.now());
+      await delay(20);
+      return mockResponse({
+        code: 0,
+        data: {
+          calendar_schema: { default_date: "20261127", date_list: DAYS },
+          has_more: offset === 0,
+          next_offset: offset + 10,
+          session_id: "sess",
+          subscribe_items: [{ item_id: `79000000000000${offset}`, name: `别的${offset}`, is_online: false }],
+        },
+      });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  return { fetch, log };
+}
+
+// openTwice opens the show once to register the device and read today's
+// first page, then forgets its season list, so the next open has today's
+// next page to send and does not know whether the show has seasons.
+async function openTwice(server) {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = server.fetch;
+  try {
+    installHost();
+    await plugin.media({ id: "7100000000000001" }).catch(() => {});
+    const rec = JSON.parse(globalThis.host.cache.get("hongguo_cal:20261127"));
+    assert.ok(rec.deviceId, "today was read");
+    rec.next = encodeShortCursor({ offset: 10, session: "sess-2", date: "20261127" });
+    rec.pending = null;
+    rec.complete = false;
+    rec.pages = 1;
+    globalThis.host.cache.set("hongguo_cal:20261127", JSON.stringify(rec), 600);
+    globalThis.host.cache.delete("hongguo_seasons:7100000000000001");
+    server.log.cursorPages = [];
+    return await plugin.media({ id: "7100000000000001" });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+test("media of a show with one season, its list not known, sends no cursor page", async () => {
+  const restoreLogs = quietLogs();
+  try {
+    const server = mediaServer({ seasons: 1 });
+    const m = await openTwice(server);
+    assert.equal(m.seasons, undefined);
+    assert.deepEqual(server.log.cursorPages, [], "today's next page is kept for later");
+  } finally {
+    restoreLogs();
+  }
+});
+
+test("media sends today's next page once the season list says there are seasons, not once the details are in", async () => {
+  const restoreLogs = quietLogs();
+  try {
+    const server = mediaServer({ seasons: 2, detailMs: 400 });
+    const m = await openTwice(server);
+    assert.equal(m.seasons.length, 2);
+    assert.equal(server.log.cursorPages.length, 1);
+    assert.ok(server.log.cursorPages[0] < server.log.detailDone, "sent before the details are in");
+  } finally {
     restoreLogs();
   }
 });

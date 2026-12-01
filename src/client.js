@@ -1134,10 +1134,19 @@ export class HongguoClient {
   // seasons lists the seasons of seriesID. preloadedSeries is the series, or
   // a promise of it, when the caller reads the details anyway; the season
   // list is requested at once, alongside the details.
-  async seasons(seriesID, preloadedSeries = null) {
+  // onList, when given, has the season list as soon as it is in, before the
+  // details it waits for.
+  async seasons(seriesID, preloadedSeries = null, { onList = null } = {}) {
     return this._withFreshDevice(false, async (ctx) => {
       const listP = this._seriesSeasons(seriesID, ctx).then(
-        (list) => ({ list }),
+        (list) => {
+          try {
+            onList?.(list);
+          } catch {
+            // The hook has no say in the answer.
+          }
+          return { list };
+        },
         (err) => ({ list: [], err })
       );
       const series = await (preloadedSeries ||

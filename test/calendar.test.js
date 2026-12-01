@@ -390,6 +390,66 @@ test("cursor pages wait until the show is known to have seasons", async () => {
   assert.equal(out[1].note, "note 200");
 });
 
+test("a call waiting to send a cursor page takes up what another call read meanwhile", async () => {
+  installHost();
+  const { client, log } = fakeCalendar({ [TODAY]: [[rel("1", "甲")], [rel("200", "剧 第二季")]] });
+  putToday();
+  putDay(record());
+  const cal = startCalendar(client, { cursors: false });
+  await delay(5);
+  // Another call reads today to the end while this one waits.
+  putDay(record({ next: "", pages: 2, complete: true, items: [rel("1", "甲"), rel("200", "剧 第二季")] }));
+  const out = await announceSeasons(client, twoSeasons(), { budgetMs: 300, calendar: cal });
+  assert.deepEqual(log, []);
+  assert.equal(out[1].note, "note 200");
+});
+
+test("a day's record is not written while another call holds the day's lock", async () => {
+  installHost();
+  const { client, log } = fakeCalendar({ [TODAY]: [[rel("1", "甲")]] });
+  const lock = `hongguo_cal_lock:${TODAY}`;
+  putToday();
+  assert.equal(host().cache.add(lock, "other", 600), true);
+  const cal = startCalendar(client);
+  await delay(60);
+  assert.deepEqual(log, [`${TODAY}:p1`], "the page is in");
+  assert.equal(day(TODAY), null, "but not written under another call's lock");
+  host().cache.delete(lock);
+  await cal.done;
+  assert.equal(day(TODAY).complete, true, "written once the lock is free");
+  cal.stop();
+});
+
+test("an estimate lowered on a cursor page turned down holds for the rest of the call", async () => {
+  installHost();
+  // The season looked for is out: the days before today are read, each
+  // with a cursor next. Pages take a little over the budget.
+  const seasons = seasonsOf([
+    { seriesId: "100", title: "剧 第一季", index: 1, episodeCount: 60 },
+    { seriesId: "200", title: "剧 第二季", index: 2, episodeCount: 60 },
+  ]);
+  const { client, log } = fakeCalendar({}, { pageMs: 1100 });
+  putToday();
+  putDay(record({ next: "", complete: true }));
+  for (const d of DATES.slice(0, 3)) putDay(record({ date: d, next: `${d}|s0|1` }));
+  host().cache.set("hongguo_cal_page_ms", "1100", 600);
+  await announceSeasons(client, seasons, { budgetMs: 1000 });
+  assert.deepEqual(log, [], "no cursor page is sent to be cut off");
+  for (const d of DATES.slice(0, 3)) assert.equal(day(d).next, `${d}|s0|1`, `${d} keeps its cursor`);
+  assert.equal(host().cache.get("hongguo_cal_page_ms"), "1100", "little time left says nothing of the estimate");
+});
+
+test("a cursor page cut off raises the estimate to the time it ran", async () => {
+  installHost();
+  const { client, log } = fakeCalendar({ [TODAY]: [[rel("1", "甲")], [rel("2", "乙")]] }, { pageMs: 1000 });
+  putToday();
+  putDay(record());
+  host().cache.set("hongguo_cal_page_ms", "100", 600);
+  await announceSeasons(client, twoSeasons(), { budgetMs: 400 });
+  assert.deepEqual(log, [`${TODAY}:p2`]);
+  assert.ok(Number(host().cache.get("hongguo_cal_page_ms")) >= 390, host().cache.get("hongguo_cal_page_ms"));
+});
+
 test("a cursor page in flight is read to the end once every season is matched", async () => {
   installHost();
   // Today's first page, cached, has the season by ID: the match is final at
