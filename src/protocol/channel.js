@@ -10,9 +10,9 @@ import {
 } from "./app.js";
 
 const DISCOVER_CHANNELS = {
-  "": { name: "推荐", requestTab: "-1", responseTab: 16, bottomTab: "7" },
-  推荐: { name: "推荐", requestTab: "-1", responseTab: 16, bottomTab: "7" },
-  recommend: { name: "推荐", requestTab: "-1", responseTab: 16, bottomTab: "7" },
+  "": { name: "推荐", requestTab: "16", responseTab: 16, bottomTab: "7" },
+  推荐: { name: "推荐", requestTab: "16", responseTab: 16, bottomTab: "7" },
+  recommend: { name: "推荐", requestTab: "16", responseTab: 16, bottomTab: "7" },
   漫剧: { name: "漫剧", requestTab: "36", responseTab: 36, bottomTab: "7" },
   motion: { name: "漫剧", requestTab: "36", responseTab: 36, bottomTab: "7" },
   comic: { name: "漫剧", requestTab: "36", responseTab: 36, bottomTab: "7" },
