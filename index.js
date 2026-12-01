@@ -216,12 +216,19 @@ function cachedSeasonList(id) {
   return null;
 }
 
-async function seasonList(client, id, detailP) {
+// onSeasons runs as soon as the season list is in and has seasons, before
+// the details it waits for.
+async function seasonList(client, id, detailP, onSeasons = null) {
   const cached = cachedSeasonList(id);
   if (cached) return cached;
   const album = await client.seasons(
     id,
-    detailP.then((d) => d.series)
+    detailP.then((d) => d.series),
+    {
+      onList: (list) => {
+        if (onSeasons && seasonsOf(list).length >= 2) onSeasons();
+      },
+    }
   );
   let entries = seasonsOf(album.seasons);
   if (entries.length < 2) entries = [];
@@ -636,12 +643,16 @@ export async function media(req) {
     if (!/^[0-9]{4,25}$/.test(id)) throw host.error("notFound", "找不到这部剧");
     // Cursor pages of the calendar wait until the show is known to have
     // seasons: one with a single season would cut them off, and lose them.
+    // They go as soon as the season list says so, not once the details are
+    // in too: today's next page needs the time.
     const knownList = cachedSeasonList(id);
     const calendar =
       knownList && knownList.length < 2 ? null : startCalendar(client, { cursors: Boolean(knownList) });
     const detailP = client.getSeriesDetail(id);
     const listAbort = new AbortController();
-    const listP = seasonList(makeClient({ signal: listAbort.signal }), id, detailP).catch((err) => {
+    const listP = seasonList(makeClient({ signal: listAbort.signal }), id, detailP, () =>
+      calendar?.allowCursors()
+    ).catch((err) => {
       if (!listAbort.signal.aborted) console.log(`[hongguo] seasons of ${id} failed: ${err?.message || err}`);
       return null;
     });

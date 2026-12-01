@@ -6,9 +6,10 @@ import { installHost } from "./host.js";
 import * as plugin from "../index.js";
 
 const LIVE = process.env.HONGGUO_LIVE === "1";
-const DOWNLOAD_TIMEOUT_MS = 20_000;
+// A whole MP4 per URL: 8.5 MiB has taken over 20 seconds on a slow link.
+const DOWNLOAD_TIMEOUT_MS = 60_000;
 
-test("live smoke test: browse, rank, filter, search, detail, danmaku, play, and CENC decrypt MP4", { skip: !LIVE, timeout: 120_000 }, async () => {
+test("live smoke test: browse, rank, filter, search, detail, danmaku, play, and CENC decrypt MP4", { skip: !LIVE, timeout: 300_000 }, async () => {
   installHost();
   const observedHosts = new Set();
   const recordUrl = (u) => {
