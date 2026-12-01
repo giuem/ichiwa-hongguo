@@ -14,7 +14,7 @@ const ROOT = path.resolve(__dirname, "..");
 import { emojify } from "../src/emoji.js";
 import { ErrCode, HongguoError, toHostError } from "../src/errors.js";
 import { parseJSONSafe, quoteLargeIntegers } from "../src/protocol/json.js";
-import { parseAlbum, parseHotSearch, parsePlanCells, parseSeries } from "../src/protocol/parse.js";
+import { parseAlbum, parseHotSearch, parsePlanCells, parseSearchTab, parseSeries } from "../src/protocol/parse.js";
 import {
   decodeDanmakuCursor,
   decodeFeedCursor,
@@ -1042,6 +1042,125 @@ test("media populates seasons name and image fields", async () => {
       current: false,
       available: true,
     });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+// Search rows seen live on 2026-12-01: an actor card (show_type 519) and a
+// discussion post (show_type 572) mixed into the 综合 tab.
+function searchFixture() {
+  return {
+    code: 0,
+    search_tabs: [
+      {
+        tab_type: 11,
+        has_more: false,
+        next_offset: 0,
+        data: [
+          {
+            show_type: 519,
+            celebrity_user_list: [
+              {
+                user_id: "2672259108714884",
+                base_info: {
+                  user_id: "2672259108714884",
+                  user_name: "代高政",
+                  user_avatar: "http://p3-reading-sign.fqnovelpic.com/novel-pic/avatar.jpg",
+                },
+                user_expand: { sub_title_info: "参演短剧·16部|获赞·1539万" },
+              },
+            ],
+          },
+          {
+            show_type: 369,
+            video_data: [
+              {
+                series_id: "7635865772341857304",
+                video_detail: {
+                  series_title: "灵葫仙缘",
+                  series_intro: "孤儿张二苟",
+                  series_cover: "https://p3-reading-sign.fqnovelpic.com/novel-pic/series.jpg",
+                  episode_cnt: 80,
+                },
+              },
+            ],
+          },
+          {
+            show_type: 572,
+            post_data: [
+              {
+                post_id: "7644100257965834752",
+                title: "灵葫在手！苦命少年逆袭修仙路",
+                video_list: [
+                  // Same series as the card above: listed once.
+                  { series_id: "7635865772341857304", title: "灵葫仙缘", cover: "https://x/c.jpg" },
+                  {
+                    series_id: 7704204191962500000,
+                    title: "从捡到仙葫开始逆袭修仙",
+                    cover: "https://p3-reading-sign.fqnovelpic.com/novel-pic/small.jpg",
+                    video_desc: "凡人少年许时",
+                    episode_cnt: 60,
+                    video_detail: {
+                      series_id_str: "7704204191962500121",
+                      series_title: "从捡到仙葫开始逆袭修仙",
+                      series_cover: "https://p3-reading-sign.fqnovelpic.com/novel-pic/big.jpg",
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+test("search lists a post's series instead of the post, and actors as persons", async () => {
+  const page = parseSearchTab(parseJSONSafe(JSON.stringify(searchFixture())), 11);
+  assert.deepEqual(
+    page.items.map((i) => `${i.kind || "series"}:${i.id}`),
+    ["person:2672259108714884", "series:7635865772341857304", "series:7704204191962500121"]
+  );
+  const fromPost = page.items[2];
+  assert.equal(fromPost.coverUrl, "https://p3-reading-sign.fqnovelpic.com/novel-pic/big.jpg");
+  assert.equal(fromPost.description, "凡人少年许时");
+  assert.equal(fromPost.episodeCount, 60);
+  assert.ok(!page.items.some((i) => i.id === "7644100257965834752"), "a post ID never becomes a card");
+
+  installHost();
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = new URL(url);
+    if (u.pathname.includes("/service/2/device_register/")) {
+      return mockResponse(
+        { device_id_str: "7123456789012345678", install_id_str: "7123456789012345679", new_user: 1 },
+        { setCookies: ["ttreq=1$mock-ttreq; Path=/"] }
+      );
+    }
+    if (u.pathname.includes("/reading/bookapi/search/tab/v")) {
+      return mockResponse(searchFixture());
+    }
+    return mockResponse({ code: 0, data: {} });
+  };
+  try {
+    const res = await plugin.search({ query: "灵葫仙缘" });
+    assert.deepEqual(res.items[0], {
+      kind: "collection",
+      id: "person:2672259108714884",
+      title: "代高政",
+      shape: "circle",
+      subtitle: "参演短剧·16部 · 获赞·1539万",
+      image: "http://p3-reading-sign.fqnovelpic.com/novel-pic/avatar.jpg",
+    });
+    assert.deepEqual(
+      res.items.slice(1).map((i) => [i.kind, i.id, Boolean(i.image)]),
+      [
+        ["media", "7635865772341857304", true],
+        ["media", "7704204191962500121", true],
+      ]
+    );
   } finally {
     globalThis.fetch = origFetch;
   }

@@ -168,9 +168,35 @@ export function parseCellChange(env) {
   return page;
 }
 
+// searchSeriesCard reads a series card from a search video entry: either a
+// flat card with its fields on video_detail, or one carrying series_id at the
+// top level (as a discussion post's video_list does).
+function searchSeriesCard(v) {
+  const vd = v?.video_detail || {};
+  const id = firstNonEmpty(vd.series_id_str, v?.series_id);
+  const title = firstNonEmpty(vd.series_title, v?.title);
+  if (!id || !title) return null;
+  return {
+    id,
+    title,
+    description: firstNonEmpty(vd.series_intro, v?.video_desc),
+    coverUrl: firstNonEmpty(vd.series_cover, v?.cover),
+    episodeCount: flexInt(vd.episode_cnt) || flexInt(v?.episode_cnt),
+    category: "",
+  };
+}
+
 export function parseSearchTab(env, tabType = 11) {
   checkCode(env, "search");
   const page = { items: [], hasMore: false, nextOffset: 0 };
+  // Posts and series cards may name the same series; keep its first card.
+  const seen = new Set();
+  const push = (item) => {
+    const key = `${item.kind || "series"}:${item.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    page.items.push(item);
+  };
   for (const tab of env?.search_tabs || []) {
     if (tab?.tab_type !== tabType) continue;
     page.hasMore = Boolean(tab.has_more);
@@ -181,7 +207,7 @@ export function parseSearchTab(env, tabType = 11) {
         const title = flexString(vd.series_title);
         const id = flexString(v?.series_id);
         if (id && title) {
-          page.items.push({
+          push({
             id,
             title,
             description: vd.series_intro || "",
@@ -195,7 +221,7 @@ export function parseSearchTab(env, tabType = 11) {
           const cid = firstNonEmpty(card?.series_id_str, card?.series_id);
           const ctitle = flexString(card?.series_title);
           if (!cid || !ctitle) continue;
-          page.items.push({
+          push({
             id: cid,
             title: ctitle,
             description: card.series_intro || "",
@@ -209,7 +235,7 @@ export function parseSearchTab(env, tabType = 11) {
         const id = flexString(book?.book_id);
         const title = flexString(book?.book_name);
         if (!id || !title) continue;
-        page.items.push({
+        push({
           id,
           title,
           description: flexString(book?.abstract),
@@ -218,18 +244,29 @@ export function parseSearchTab(env, tabType = 11) {
           category: "",
         });
       }
+      // An actor card: the ID is a user ID, which opens a person page, not a series.
       for (const user of row?.celebrity_user_list || []) {
-        const id = flexString(user?.user_id);
-        const name = flexString(user?.base_info?.user_name);
+        const info = user?.base_info || {};
+        const id = firstNonEmpty(user?.user_id, info.user_id);
+        const name = flexString(info.user_name);
         if (id && name) {
-          page.items.push({ id, title: name, description: "", coverUrl: "", episodeCount: 0, category: "" });
+          push({
+            kind: "person",
+            id,
+            title: name,
+            description: flexString(user?.user_expand?.sub_title_info).replace(/\|/g, " · "),
+            coverUrl: firstNonEmpty(info.user_avatar, info.expand_user_avatar),
+            episodeCount: 0,
+            category: "",
+          });
         }
       }
+      // A discussion post's ID is not a series, so it opens nothing; list the
+      // series it links to instead.
       for (const post of asArray(row?.post_data)) {
-        const id = flexString(post?.post_id);
-        const title = flexString(post?.title);
-        if (id && title) {
-          page.items.push({ id, title, description: "", coverUrl: "", episodeCount: 0, category: "" });
+        for (const v of asArray(post?.video_list)) {
+          const card = searchSeriesCard(v);
+          if (card) push(card);
         }
       }
     }
