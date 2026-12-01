@@ -832,7 +832,11 @@ export async function search(req) {
     }
     const out = {
       layout: "grid",
-      items: page.items.map((s) => showToCard(s)),
+      items: page.items.map((s) =>
+        s.kind === "person"
+          ? actorToCard({ userId: s.id, actor: s.title, intro: s.description, avatarUrl: s.coverUrl })
+          : showToCard(s)
+      ),
     };
     if (page.hasMore && page.cursor) out.cursor = page.cursor;
     return out;
